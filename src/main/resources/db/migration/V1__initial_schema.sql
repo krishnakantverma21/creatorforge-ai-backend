@@ -1,0 +1,46 @@
+CREATE TABLE users (
+  id BINARY(16) NOT NULL PRIMARY KEY,
+  email VARCHAR(255) NOT NULL UNIQUE,
+  password_hash VARCHAR(255) NOT NULL,
+  display_name VARCHAR(80) NOT NULL,
+  role VARCHAR(24) NOT NULL DEFAULT 'USER',
+  status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE',
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB;
+
+CREATE TABLE credit_wallets (
+  id BINARY(16) NOT NULL PRIMARY KEY,
+  user_id BINARY(16) NOT NULL UNIQUE,
+  balance BIGINT NOT NULL DEFAULT 0,
+  version BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  CONSTRAINT fk_wallet_user FOREIGN KEY (user_id) REFERENCES users(id),
+  CONSTRAINT chk_wallet_balance CHECK (balance >= 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE credit_transactions (
+  id BINARY(16) NOT NULL PRIMARY KEY,
+  wallet_id BINARY(16) NOT NULL,
+  amount BIGINT NOT NULL,
+  transaction_type VARCHAR(24) NOT NULL,
+  description VARCHAR(255) NOT NULL,
+  reference_id VARCHAR(100) NULL,
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  CONSTRAINT fk_credit_tx_wallet FOREIGN KEY (wallet_id) REFERENCES credit_wallets(id),
+  INDEX idx_credit_tx_wallet_created (wallet_id, created_at)
+) ENGINE=InnoDB;
+
+CREATE TABLE projects (
+  id BINARY(16) NOT NULL PRIMARY KEY,
+  user_id BINARY(16) NOT NULL,
+  title VARCHAR(120) NOT NULL,
+  project_type VARCHAR(32) NOT NULL,
+  prompt TEXT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'DRAFT',
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  CONSTRAINT fk_project_user FOREIGN KEY (user_id) REFERENCES users(id),
+  INDEX idx_projects_user_updated (user_id, updated_at)
+) ENGINE=InnoDB;

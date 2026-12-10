@@ -1,0 +1,19 @@
+target/
+.idea/
+.vscode/
+*.iml
+.env
+.DS_Store
+# Environment secrets
+.env.*
+!.env.example
+
+# Java and Maven
+*.class
+*.jar
+*.war
+.mvn/wrapper/maven-wrapper.jar
+
+# Logs
+*.log
+logs/

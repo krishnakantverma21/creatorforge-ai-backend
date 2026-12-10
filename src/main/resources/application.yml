@@ -1,0 +1,96 @@
+
+server:
+  port: ${SERVER_PORT:8080}
+  error:
+    include-message: never
+    include-binding-errors: never
+
+spring:
+  application:
+    name: creatorforge-api
+
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/creatorforge?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC}
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:root}
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+        jdbc:
+          time_zone: UTC
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+  jackson:
+    time-zone: UTC
+
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
+
+  # Gmail SMTP Configuration
+  mail:
+    host: smtp.gmail.com
+    port: 587
+    username: ${MAIL_USERNAME}
+    password: ${MAIL_PASSWORD}
+    properties:
+      mail:
+        smtp:
+          auth: true
+          starttls:
+            enable: true
+            required: true
+        transport:
+          protocol: smtp
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:local-only-change-this-secret-key-before-deploying-123456}
+    expiration-ms: ${JWT_EXPIRATION_MS:86400000}
+
+  cors:
+    allowed-origins: ${APP_CORS_ORIGINS:http://localhost:5173,http://localhost:3000}
+
+  credits:
+    signup-bonus: 100
+    script-generation-cost: ${SCRIPT_GENERATION_COST:10}
+
+  ollama:
+    base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+    model: ${OLLAMA_MODEL:qwen2.5:1.5b}
+  comfyui:
+    base-url: ${COMFYUI_BASE_URL:http://127.0.0.1:8188}
+    workflow-path: ${COMFYUI_WORKFLOW_PATH:D:/CreatorForgeAI/ImageGenerator/workflow_api.json}
+    output-dir: ${COMFYUI_OUTPUT_DIR:D:/CreatorForgeAI/ImageGenerator/generated-images}
+    connection-timeout: 10000
+    read-timeout: 30000
+  storage:
+    profile-picture-dir: ${PROFILE_PICTURE_DIR:D:/CreatorForge-Storage/profile-pictures}
+
+  # Forgot Password Configuration
+  password-reset:
+    otp-expiry-minutes: 10
+    resend-cooldown-seconds: 60
+    max-attempts: 5
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
