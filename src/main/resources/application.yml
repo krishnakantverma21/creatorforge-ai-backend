@@ -64,15 +64,26 @@ app:
     signup-bonus: 100
     script-generation-cost: ${SCRIPT_GENERATION_COST:10}
 
+  # Local Ollama Configuration
   ollama:
     base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
     model: ${OLLAMA_MODEL:qwen2.5:1.5b}
+
+  # Groq Cloud AI Configuration
+  groq:
+    api-key: ${GROQ_API_KEY:}
+    base-url: ${GROQ_BASE_URL:https://api.groq.com/openai/v1}
+    model: ${GROQ_MODEL:openai/gpt-oss-20b}
+
+  # ComfyUI Image Generation Configuration
   comfyui:
     base-url: ${COMFYUI_BASE_URL:http://127.0.0.1:8188}
     workflow-path: ${COMFYUI_WORKFLOW_PATH:D:/CreatorForgeAI/ImageGenerator/workflow_api.json}
     output-dir: ${COMFYUI_OUTPUT_DIR:D:/CreatorForgeAI/ImageGenerator/generated-images}
     connection-timeout: 10000
     read-timeout: 30000
+
+  # Profile Picture Storage
   storage:
     profile-picture-dir: ${PROFILE_PICTURE_DIR:D:/CreatorForge-Storage/profile-pictures}
 

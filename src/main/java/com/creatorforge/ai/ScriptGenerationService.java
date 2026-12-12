@@ -16,14 +16,14 @@ public class ScriptGenerationService {
     private static final Logger logger =
             LoggerFactory.getLogger(ScriptGenerationService.class);
 
-    private final OllamaScriptClient aiClient;
+    private final GroqScriptClient aiClient;
     private final CreditService credits;
     private final GeneratedScriptStore store;
     private final NotificationService notificationService;
     private final long generationCost;
 
     public ScriptGenerationService(
-            OllamaScriptClient aiClient,
+            GroqScriptClient aiClient,
             CreditService credits,
             GeneratedScriptStore store,
             NotificationService notificationService,
@@ -36,15 +36,10 @@ public class ScriptGenerationService {
         this.generationCost = generationCost;
     }
 
-    // =====================================
-    // GENERATE AI SCRIPT
-    // =====================================
-
     public ScriptDtos.GenerateResponse generate(
             String email,
             ScriptDtos.GenerateRequest request) {
 
-        // Deduct credits before generation
         credits.debit(
                 email,
                 generationCost,
@@ -82,7 +77,7 @@ public class ScriptGenerationService {
 
         try {
 
-            // Generate script using Ollama
+            // Generate script using Groq
             script = aiClient.generate(instructions, prompt);
 
             // Save generated script
@@ -100,10 +95,6 @@ public class ScriptGenerationService {
             throw ex;
         }
 
-        // =====================================
-        // CREATE AUTOMATIC NOTIFICATION
-        // =====================================
-
         try {
 
             notificationService.createNotification(
@@ -116,9 +107,6 @@ public class ScriptGenerationService {
 
         } catch (RuntimeException ex) {
 
-            // Notification failure must not affect
-            // successful script generation.
-
             logger.error(
                     "Unable to create script generation notification for user: {}",
                     email,
@@ -126,7 +114,6 @@ public class ScriptGenerationService {
             );
         }
 
-        // Get remaining credits
         long remaining = credits.balance(email);
 
         return new ScriptDtos.GenerateResponse(
