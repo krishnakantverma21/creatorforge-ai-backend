@@ -1,10 +1,9 @@
 
 package com.creatorforge.image;
 
+import com.creatorforge.credits.CreditService;
 import com.creatorforge.user.User;
 import com.creatorforge.user.UserRepository;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -15,54 +14,44 @@ import org.springframework.web.server.ResponseStatusException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 
 @Service
 public class ImageGenerationService {
 
-    private static final Duration MISSING_JOB_GRACE_PERIOD =
-            Duration.ofMinutes(2);
-
-    private final ComfyUIClient comfyUI;
-    private final ObjectMapper objectMapper;
+    private final CloudflareImageClient cloudflare;
     private final UserRepository users;
     private final GeneratedImageRepository images;
-
-    private final Path workflowPath;
+    private final CreditService credits;
     private final Path outputDirectory;
+    private final int imageGenerationCost;
 
     public ImageGenerationService(
-            ComfyUIClient comfyUI,
-            ObjectMapper objectMapper,
+            CloudflareImageClient cloudflare,
             UserRepository users,
             GeneratedImageRepository images,
-            @Value("${app.comfyui.workflow-path}") String workflowPath,
-            @Value("${app.comfyui.output-dir}") String outputDirectory) {
+            CreditService credits,
+            @Value("${app.storage.generated-image-dir:${java.io.tmpdir}/creatorforge/generated-images}")
+            String outputDirectory,
+            @Value("${app.credits.image-generation-cost:10}")
+            int imageGenerationCost) {
 
-        this.comfyUI = comfyUI;
-        this.objectMapper = objectMapper;
+        this.cloudflare = cloudflare;
         this.users = users;
         this.images = images;
-
-        this.workflowPath = Path.of(workflowPath)
-                .toAbsolutePath()
-                .normalize();
-
+        this.credits = credits;
         this.outputDirectory = Path.of(outputDirectory)
                 .toAbsolutePath()
                 .normalize();
+        this.imageGenerationCost = imageGenerationCost;
     }
 
     // =========================================
     // GENERATE IMAGE
     // =========================================
 
-    @Transactional
     public ImageDtos.GenerateResponse generate(
             String email,
             ImageDtos.GenerateRequest request) {
@@ -73,98 +62,196 @@ public class ImageGenerationService {
                         "User not found."
                 ));
 
-        try {
+        String prompt = request.prompt().trim();
 
-            if (!Files.isRegularFile(workflowPath)) {
-                throw new ResponseStatusException(
-                        HttpStatus.INTERNAL_SERVER_ERROR,
-                        "ComfyUI workflow file was not found."
+        String negativePrompt = request.negativePrompt() == null
+                ? ""
+                : request.negativePrompt().trim();
+
+        int width = request.width() == null ? 512 : request.width();
+        int height = request.height() == null ? 512 : request.height();
+
+        String promptId = UUID.randomUUID().toString();
+
+        GeneratedImage record = new GeneratedImage(
+                user,
+                promptId,
+                prompt,
+                negativePrompt,
+                width,
+                height
+        );
+
+        boolean debited = false;
+        boolean recordSaved = false;
+
+        try {
+            images.save(record);
+            recordSaved = true;
+
+            credits.debit(
+                    email,
+                    imageGenerationCost,
+                    "AI image generation"
+            );
+            debited = true;
+
+            record.markProcessing();
+            images.save(record);
+
+            String finalPrompt = buildPrompt(prompt, negativePrompt);
+            byte[] imageBytes = cloudflare.generateImage(finalPrompt);
+
+            if (imageBytes == null || imageBytes.length == 0) {
+                throw new IllegalStateException(
+                        "Cloudflare returned an empty image."
                 );
             }
 
-            Map<String, Object> workflow = objectMapper.readValue(
-                    Files.readString(workflowPath),
-                    new TypeReference<>() {}
-            );
+            String extension = detectImageExtension(imageBytes);
+            String filename = UUID.randomUUID() + extension;
 
-            Map<String, Object> positive = getInputs(workflow, "73");
-            positive.put("text", request.prompt().trim());
+            Files.createDirectories(outputDirectory);
 
-            Map<String, Object> negative = getInputs(workflow, "74");
-            negative.put(
-                    "text",
-                    request.negativePrompt() == null
-                            ? ""
-                            : request.negativePrompt().trim()
-            );
+            Path destination = outputDirectory
+                    .resolve(filename)
+                    .normalize();
 
-            Map<String, Object> dimensions = getInputs(workflow, "75");
+            if (!destination.startsWith(outputDirectory)) {
+                throw new IllegalStateException(
+                        "Invalid image storage path."
+                );
+            }
 
-            dimensions.put(
-                    "width",
-                    request.width() == null ? 512 : request.width()
-            );
+            Files.write(destination, imageBytes);
 
-            dimensions.put(
-                    "height",
-                    request.height() == null ? 512 : request.height()
-            );
-
-            dimensions.put("batch_size", 1);
-
-            Map<String, Object> sampler = getInputs(workflow, "76");
-
-            sampler.put(
-                    "seed",
-                    ThreadLocalRandom.current().nextLong(
-                            0,
-                            Long.MAX_VALUE
-                    )
-            );
-
-            String promptId = comfyUI.submitWorkflow(workflow);
-
-            GeneratedImage generatedImage = new GeneratedImage(
-                    user,
-                    promptId,
-                    request.prompt().trim(),
-                    request.negativePrompt() == null
-                            ? ""
-                            : request.negativePrompt().trim(),
-                    request.width() == null ? 512 : request.width(),
-                    request.height() == null ? 512 : request.height()
-            );
-
-            images.save(generatedImage);
+            record.markCompleted(filename);
+            images.save(record);
 
             return new ImageDtos.GenerateResponse(
                     promptId,
-                    "QUEUED",
-                    "Your image-generation request has been submitted.",
+                    "COMPLETED",
+                    "Image generated successfully.",
                     Instant.now()
             );
 
-        } catch (IOException ex) {
+        } catch (Exception ex) {
 
-            throw new ResponseStatusException(
-                    HttpStatus.INTERNAL_SERVER_ERROR,
-                    "Could not read the ComfyUI workflow file."
+            if (record.getImageFilename() != null) {
+                try {
+                    Files.deleteIfExists(
+                            outputDirectory
+                                    .resolve(record.getImageFilename())
+                                    .normalize()
+                    );
+                } catch (IOException ignored) {
+                    // Preserve the original error.
+                }
+            }
+
+            if (recordSaved) {
+                record.markFailed(safeErrorMessage(ex));
+                images.save(record);
+            }
+
+            if (debited) {
+                try {
+                    credits.refund(
+                            email,
+                            imageGenerationCost,
+                            "Refund for failed AI image generation"
+                    );
+                } catch (Exception refundException) {
+                    // Log refund failures in production.
+                }
+            }
+
+            return new ImageDtos.GenerateResponse(
+                    promptId,
+                    "FAILED",
+                    "Image generation failed. Any deducted credits have been refunded where possible.",
+                    Instant.now()
             );
         }
+    }
+
+    // =========================================
+    // BUILD PROMPT
+    // =========================================
+
+    private String buildPrompt(
+            String prompt,
+            String negativePrompt) {
+
+        if (negativePrompt == null || negativePrompt.isBlank()) {
+            return prompt;
+        }
+
+        return prompt
+                + "\n\nAvoid including these elements: "
+                + negativePrompt
+                + ".";
+    }
+
+    // =========================================
+    // DETECT IMAGE FORMAT
+    // =========================================
+
+    private String detectImageExtension(byte[] bytes) {
+
+        // PNG signature
+        if (bytes.length >= 8
+                && (bytes[0] & 0xFF) == 0x89
+                && bytes[1] == 0x50
+                && bytes[2] == 0x4E
+                && bytes[3] == 0x47
+                && bytes[4] == 0x0D
+                && bytes[5] == 0x0A
+                && bytes[6] == 0x1A
+                && bytes[7] == 0x0A) {
+
+            return ".png";
+        }
+
+        // JPEG signature
+        if (bytes.length >= 3
+                && (bytes[0] & 0xFF) == 0xFF
+                && (bytes[1] & 0xFF) == 0xD8
+                && (bytes[2] & 0xFF) == 0xFF) {
+
+            return ".jpg";
+        }
+
+        throw new IllegalStateException(
+                "Cloudflare returned an unsupported image format."
+        );
+    }
+
+    // =========================================
+    // SAFE ERROR MESSAGE
+    // =========================================
+
+    private String safeErrorMessage(Exception ex) {
+
+        if (ex instanceof ResponseStatusException responseException) {
+            return responseException.getReason() == null
+                    ? "Image generation failed."
+                    : responseException.getReason();
+        }
+
+        return "Image generation failed. Please try again.";
     }
 
     // =========================================
     // CHECK IMAGE GENERATION STATUS
     // =========================================
 
-    @Transactional
+    @Transactional(readOnly = true)
     public ImageDtos.StatusResponse getStatus(
             String email,
             String promptId) {
 
         GeneratedImage record = findOwnedImage(email, promptId);
-
-        synchronizeStatus(record);
 
         return createStatusResponse(record);
     }
@@ -173,289 +260,17 @@ public class ImageGenerationService {
     // CANCEL IMAGE GENERATION
     // =========================================
 
-    @Transactional
+    @Transactional(readOnly = true)
     public ImageDtos.StatusResponse cancelGeneration(
             String email,
             String promptId) {
 
-        GeneratedImage record = findOwnedImage(email, promptId);
+        findOwnedImage(email, promptId);
 
-        if ("CANCELLED".equals(record.getStatus())) {
-            return createStatusResponse(record);
-        }
-
-        if ("COMPLETED".equals(record.getStatus())
-                || "FAILED".equals(record.getStatus())) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT,
-                    "This image generation can no longer be cancelled."
-            );
-        }
-
-        boolean cancelled = comfyUI.cancelPrompt(promptId);
-
-        if (!cancelled) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT,
-                    "This generation is not currently queued or safely identifiable as running. Please try again."
-            );
-        }
-
-        record.markCancelled();
-
-        images.save(record);
-
-        comfyUI.removeProgress(promptId);
-
-        return createStatusResponse(record);
-    }
-
-    // =========================================
-    // SYNCHRONIZE STATUS WITH COMFYUI
-    // =========================================
-
-    private void synchronizeStatus(GeneratedImage record) {
-
-        if ("COMPLETED".equals(record.getStatus())
-                || "FAILED".equals(record.getStatus())
-                || "CANCELLED".equals(record.getStatus())) {
-            return;
-        }
-
-        // Read actual generation progress from WebSocket.
-        int progress = comfyUI.getProgress(record.getPromptId());
-
-        record.updateProgress(progress);
-
-        // First check ComfyUI history.
-        Map<?, ?> history = comfyUI.getHistory(record.getPromptId());
-
-        Object jobObject = history.get(record.getPromptId());
-
-        if (jobObject instanceof Map<?, ?> job) {
-
-            Object statusObject = job.get("status");
-
-            if (statusObject instanceof Map<?, ?> status) {
-
-                Object statusValue = status.get("status_str");
-
-                String statusText = statusValue == null
-                        ? ""
-                        : String.valueOf(statusValue);
-
-                if ("error".equalsIgnoreCase(statusText)
-                        || "failed".equalsIgnoreCase(statusText)) {
-
-                    record.markFailed(
-                            "ComfyUI could not generate the requested image."
-                    );
-
-                    images.save(record);
-                    return;
-                }
-
-                if ("interrupted".equalsIgnoreCase(statusText)) {
-
-                    record.markCancelled();
-
-                    images.save(record);
-                    comfyUI.removeProgress(record.getPromptId());
-                    return;
-                }
-            }
-
-            Object outputsObject = job.get("outputs");
-
-            if (outputsObject instanceof Map<?, ?> outputs) {
-
-                saveCompletedImage(record, outputs);
-                return;
-            }
-
-            record.markProcessing();
-
-            images.save(record);
-            return;
-        }
-
-        // Job not found in history. Check active queue.
-        Map<?, ?> queue = comfyUI.getQueue();
-
-        if (isPromptInQueue(
-                queue,
-                "queue_running",
-                record.getPromptId())) {
-
-            record.markProcessing();
-
-            images.save(record);
-            return;
-        }
-
-        if (isPromptInQueue(
-                queue,
-                "queue_pending",
-                record.getPromptId())) {
-
-            record.markQueued();
-
-            images.save(record);
-            return;
-        }
-
-        // Do not immediately fail a newly submitted job.
-        Duration age = Duration.between(
-                record.getCreatedAt(),
-                Instant.now()
+        throw new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "Image generation runs as a synchronous request and cannot be cancelled."
         );
-
-        if (age.compareTo(MISSING_JOB_GRACE_PERIOD) > 0) {
-
-            record.markFailed(
-                    "Generation was interrupted or the job is no longer available in ComfyUI."
-            );
-
-            images.save(record);
-        }
-    }
-
-    // =========================================
-    // CHECK WHETHER PROMPT EXISTS IN QUEUE
-    // =========================================
-
-    private boolean isPromptInQueue(
-            Map<?, ?> queue,
-            String queueName,
-            String promptId) {
-
-        Object queueObject = queue.get(queueName);
-
-        if (!(queueObject instanceof List<?> entries)) {
-            return false;
-        }
-
-        for (Object entry : entries) {
-
-            // ComfyUI queue entries:
-            // [queue_number, prompt_id, workflow, ...]
-
-            if (entry instanceof List<?> values
-                    && values.size() > 1
-                    && promptId.equals(String.valueOf(values.get(1)))) {
-
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    // =========================================
-    // SAVE COMPLETED IMAGE FROM COMFYUI
-    // =========================================
-
-    private void saveCompletedImage(
-            GeneratedImage record,
-            Map<?, ?> outputs) {
-
-        if ("COMPLETED".equals(record.getStatus())
-                || "CANCELLED".equals(record.getStatus())) {
-            return;
-        }
-
-        Object saveNodeObject = outputs.get("78");
-
-        if (!(saveNodeObject instanceof Map<?, ?> saveNode)) {
-
-            record.markFailed(
-                    "ComfyUI completed without returning the expected image output."
-            );
-
-            images.save(record);
-            return;
-        }
-
-        Object imagesObject = saveNode.get("images");
-
-        if (!(imagesObject instanceof List<?> imageList)
-                || imageList.isEmpty()
-                || !(imageList.get(0) instanceof Map<?, ?> image)) {
-
-            record.markFailed(
-                    "ComfyUI did not return a valid generated image."
-            );
-
-            images.save(record);
-            return;
-        }
-
-        Object filenameObject = image.get("filename");
-
-        if (!(filenameObject instanceof String filename)
-                || filename.isBlank()) {
-
-            record.markFailed(
-                    "ComfyUI returned an invalid image filename."
-            );
-
-            images.save(record);
-            return;
-        }
-
-        Object subfolderValue = image.get("subfolder");
-
-        String subfolder = subfolderValue == null
-                ? ""
-                : String.valueOf(subfolderValue);
-
-        Object typeValue = image.get("type");
-
-        String type = typeValue == null
-                ? "output"
-                : String.valueOf(typeValue);
-
-        try {
-
-            Files.createDirectories(outputDirectory);
-
-            byte[] imageBytes = comfyUI.downloadImage(
-                    filename,
-                    subfolder,
-                    type
-            );
-
-            String savedName = UUID.randomUUID() + ".png";
-
-            Path destination = outputDirectory
-                    .resolve(savedName)
-                    .normalize();
-
-            if (!destination.startsWith(outputDirectory)) {
-
-                throw new ResponseStatusException(
-                        HttpStatus.BAD_REQUEST,
-                        "Invalid image storage path."
-                );
-            }
-
-            Files.write(destination, imageBytes);
-
-            record.markCompleted(savedName);
-
-            images.save(record);
-
-            comfyUI.removeProgress(record.getPromptId());
-
-        } catch (IOException ex) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.INTERNAL_SERVER_ERROR,
-                    "Could not save the generated image."
-            );
-        }
     }
 
     // =========================================
@@ -471,38 +286,38 @@ public class ImageGenerationService {
         switch (record.getStatus()) {
 
             case "COMPLETED":
-
                 imageUrl = "/api/v1/ai/images/files/"
                         + record.getImageFilename();
-
                 message = "Image generated successfully.";
                 break;
 
             case "FAILED":
-
-                message = record.getErrorMessage();
+                message = record.getErrorMessage() == null
+                        ? "Image generation failed."
+                        : record.getErrorMessage();
                 break;
 
             case "CANCELLED":
-
                 message = "Image generation cancelled.";
                 break;
 
             case "PROCESSING":
-
                 message = "Your image is being generated.";
                 break;
 
             default:
-
                 message = "Your image is waiting to be generated.";
                 break;
         }
 
+        int progress = "COMPLETED".equals(record.getStatus())
+                ? 100
+                : record.getProgress();
+
         return new ImageDtos.StatusResponse(
                 record.getPromptId(),
                 record.getStatus(),
-                record.getProgress(),
+                progress,
                 imageUrl,
                 message
         );
@@ -529,7 +344,6 @@ public class ImageGenerationService {
     // GET IMAGE GENERATION HISTORY
     // =========================================
 
-    @Transactional
     public List<ImageDtos.HistoryItem> getHistory(String email) {
 
         User user = users.findByEmail(email)
@@ -539,67 +353,23 @@ public class ImageGenerationService {
                 ));
 
         List<GeneratedImage> history =
-                images.findAllByUser_IdOrderByCreatedAtDesc(
-                        user.getId()
-                );
-
-        // Synchronize only active records.
-        for (GeneratedImage record : history) {
-
-            if (!"COMPLETED".equals(record.getStatus())
-                    && !"FAILED".equals(record.getStatus())
-                    && !"CANCELLED".equals(record.getStatus())) {
-
-                synchronizeStatus(record);
-            }
-        }
+                images.findAllByUser_IdOrderByCreatedAtDesc(user.getId());
 
         return history.stream()
                 .map(record -> {
 
-                    String imageUrl = null;
-                    String message;
-
-                    switch (record.getStatus()) {
-
-                        case "COMPLETED":
-
-                            imageUrl = "/api/v1/ai/images/files/"
-                                    + record.getImageFilename();
-
-                            message = "Image generated successfully.";
-                            break;
-
-                        case "FAILED":
-
-                            message = record.getErrorMessage();
-                            break;
-
-                        case "CANCELLED":
-
-                            message = "Image generation cancelled.";
-                            break;
-
-                        case "PROCESSING":
-
-                            message = "Your image is being generated.";
-                            break;
-
-                        default:
-
-                            message = "Your image is waiting to be generated.";
-                            break;
-                    }
+                    ImageDtos.StatusResponse status =
+                            createStatusResponse(record);
 
                     return new ImageDtos.HistoryItem(
                             record.getPromptId(),
                             record.getPositivePrompt(),
                             record.getStatus(),
-                            record.getProgress(),
+                            status.progress(),
                             record.getWidth(),
                             record.getHeight(),
-                            imageUrl,
-                            message,
+                            status.imageUrl(),
+                            status.message(),
                             record.getCreatedAt(),
                             record.getCompletedAt()
                     );
@@ -611,11 +381,10 @@ public class ImageGenerationService {
     // GET GENERATED IMAGE
     // =========================================
 
-    @Transactional(readOnly = true)
     public byte[] getImage(String email, String filename) {
 
         if (filename == null || !filename.matches(
-                "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.png")) {
+                "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.(png|jpg)")) {
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
@@ -631,7 +400,6 @@ public class ImageGenerationService {
                 ));
 
         if (!"COMPLETED".equals(record.getStatus())) {
-
             throw new ResponseStatusException(
                     HttpStatus.NOT_FOUND,
                     "Image generation is not completed."
@@ -643,7 +411,6 @@ public class ImageGenerationService {
                 .normalize();
 
         if (!imagePath.startsWith(outputDirectory)) {
-
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Invalid image path."
@@ -651,9 +418,7 @@ public class ImageGenerationService {
         }
 
         try {
-
             if (!Files.isRegularFile(imagePath)) {
-
                 throw new ResponseStatusException(
                         HttpStatus.NOT_FOUND,
                         "Generated image file not found."
@@ -663,43 +428,10 @@ public class ImageGenerationService {
             return Files.readAllBytes(imagePath);
 
         } catch (IOException ex) {
-
             throw new ResponseStatusException(
                     HttpStatus.INTERNAL_SERVER_ERROR,
                     "Could not read the generated image."
             );
         }
-    }
-
-    // =========================================
-    // WORKFLOW NODE ACCESS
-    // =========================================
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> getInputs(
-            Map<String, Object> workflow,
-            String nodeId) {
-
-        Object nodeObject = workflow.get(nodeId);
-
-        if (!(nodeObject instanceof Map<?, ?> node)) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.INTERNAL_SERVER_ERROR,
-                    "Workflow node " + nodeId + " was not found."
-            );
-        }
-
-        Object inputsObject = node.get("inputs");
-
-        if (!(inputsObject instanceof Map<?, ?>)) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.INTERNAL_SERVER_ERROR,
-                    "Workflow inputs are missing for node " + nodeId + "."
-            );
-        }
-
-        return (Map<String, Object>) inputsObject;
     }
 }
